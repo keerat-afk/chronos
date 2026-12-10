@@ -1,0 +1,53 @@
+services:
+  engine:
+    build: .
+    image: chronos:local
+    pull_policy: build
+    command: ["chronos-engine"]
+    environment:
+      PORT: "8080"
+      CHRONOS_DB: /data/chronos.db
+    volumes: ["engine_data:/data"]
+    ports: ["8080:8080"]
+  gateway:
+    image: chronos:local
+    pull_policy: never
+    command: ["chronos-service", "gateway"]
+    depends_on: [engine]
+    environment:
+      PORT: "8081"
+      CHRONOS_ENGINE: http://engine:8080
+      INVENTORY_URL: http://inventory:8082
+      PAYMENT_URL: http://payment:8083
+    ports: ["8081:8081"]
+  inventory:
+    image: chronos:local
+    pull_policy: never
+    command: ["chronos-service", "inventory"]
+    depends_on: [engine]
+    environment:
+      PORT: "8082"
+      CHRONOS_ENGINE: http://engine:8080
+      CHRONOS_SERVICE_DB: /data/inventory.db
+    volumes: ["inventory_data:/data"]
+  payment:
+    image: chronos:local
+    pull_policy: never
+    command: ["chronos-service", "payment"]
+    depends_on: [engine]
+    environment:
+      PORT: "8083"
+      CHRONOS_ENGINE: http://engine:8080
+      CHRONOS_SERVICE_DB: /data/payment.db
+    volumes: ["payment_data:/data"]
+  web:
+    build: ./web
+    environment:
+      CHRONOS_ENGINE: http://engine:8080
+      CHRONOS_GATEWAY: http://gateway:8081
+    depends_on: [engine,gateway,inventory,payment]
+    ports: ["5173:5173"]
+volumes:
+  engine_data:
+  inventory_data:
+  payment_data:
