@@ -1,0 +1,17 @@
+:{$PORT:5173} {
+	handle /api/* {
+		@write method POST PUT PATCH DELETE
+		respond @write "The public API is read-only" 405
+		reverse_proxy {$CHRONOS_ENGINE:http://localhost:8080}
+	}
+
+	handle /demo/* {
+		reverse_proxy {$CHRONOS_GATEWAY:http://localhost:8081}
+	}
+
+	handle {
+		root * /srv
+		try_files {path} /index.html
+		file_server
+	}
+}

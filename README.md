@@ -72,7 +72,7 @@ With Compose running, `python3 tests/compose_e2e.py` checks all scenarios and pe
 - The demo service writes and recorder delivery are not atomic. The recorder retries transient delivery failures using stable event IDs, but an unrecoverable recorder outage can leave a service-side change without a Chronos event. Production instrumentation would need a transactional outbox.
 - The local API has no authentication and permits cross-origin requests. Bind or isolate the Compose network before using it outside a trusted development machine.
 
-See [architecture](docs/ARCHITECTURE.md), [debugging guide](docs/DEBUGGING.md), [benchmark report](docs/BENCHMARK.md), and [demo script](docs/DEMO.md).
+See [architecture](docs/ARCHITECTURE.md), [debugging guide](docs/DEBUGGING.md), [benchmark report](docs/BENCHMARK.md), [deployment plan](docs/DEPLOYMENT.md), and [demo script](docs/DEMO.md).
 
 ## Repository map
 

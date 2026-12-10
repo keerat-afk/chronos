@@ -1,0 +1,44 @@
+# Import this file into a Railway project. Expose only the web service.
+# The three named volumes must mount at /data to preserve SQLite logs.
+services:
+  engine:
+    build: .
+    command: ["chronos-engine"]
+    environment:
+      PORT: "8080"
+      CHRONOS_DB: /data/chronos.db
+    volumes: ["engine_data:/data"]
+  gateway:
+    build: .
+    command: ["chronos-service", "gateway"]
+    environment:
+      PORT: "8081"
+      CHRONOS_ENGINE: http://engine.railway.internal:8080
+      INVENTORY_URL: http://inventory.railway.internal:8082
+      PAYMENT_URL: http://payment.railway.internal:8083
+  inventory:
+    build: .
+    command: ["chronos-service", "inventory"]
+    environment:
+      PORT: "8082"
+      CHRONOS_ENGINE: http://engine.railway.internal:8080
+      CHRONOS_SERVICE_DB: /data/inventory.db
+    volumes: ["inventory_data:/data"]
+  payment:
+    build: .
+    command: ["chronos-service", "payment"]
+    environment:
+      PORT: "8083"
+      CHRONOS_ENGINE: http://engine.railway.internal:8080
+      CHRONOS_SERVICE_DB: /data/payment.db
+    volumes: ["payment_data:/data"]
+  web:
+    build: ./web
+    environment:
+      CHRONOS_ENGINE: http://engine.railway.internal:8080
+      CHRONOS_GATEWAY: http://gateway.railway.internal:8081
+    ports: ["5173:5173"]
+volumes:
+  engine_data:
+  inventory_data:
+  payment_data:
