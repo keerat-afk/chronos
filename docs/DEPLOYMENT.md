@@ -1,5 +1,7 @@
 # Live demo deployment
 
+The verified public deployment is [chronos-demo-production.up.railway.app](https://chronos-demo-production.up.railway.app). On 11 December 2026, the dashboard, normal and latency runs, causal findings, replay state, WebSocket handshake, and run persistence after a service restart were checked through this URL.
+
 The production demo uses `Dockerfile.demo`. It runs the engine, gateway, inventory, payment, and Caddy as five concurrent processes in one container. Caddy serves the built React dashboard and proxies `/api` and `/demo` to the local Rust processes. The three SQLite files live in `/data`, which must be backed by a persistent volume. If any process exits, the launcher stops the others so the platform can restart the entire container.
 
 This packaging is intended for a small public demo on a one-service host. It retains real HTTP communication and asynchronous work, but the services share a machine and failure domain. Use `compose.yaml` to reproduce the five-container distributed environment locally. `compose.railway.yaml` is an optional five-service Railway layout for plans with enough service and volume capacity.
@@ -30,7 +32,8 @@ railway init --name chronos-demo
 railway add --service chronos-demo \
   --variables PORT=5173 \
   --variables RAILWAY_DOCKERFILE_PATH=Dockerfile.demo
-railway volume add --service chronos-demo --mount-path /data
+railway service link chronos-demo
+railway volume add --mount-path /data
 railway up --service chronos-demo
 railway domain --service chronos-demo --port 5173
 ```

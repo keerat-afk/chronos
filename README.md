@@ -2,6 +2,8 @@
 
 Chronos records events from three concurrent Rust services, persists them in an append-only SQLite log, reconstructs state at any causal step, and explains controlled failures. A React console shows the event timeline, causal graph, service topology, state, and replay controls.
 
+**Live demo:** [chronos-demo-production.up.railway.app](https://chronos-demo-production.up.railway.app). It runs the instrumented services in one container with a persistent volume; the five-container environment below is the reproducible distributed setup. The public demo accepts controlled scenario runs and may be unavailable when its hosting trial or usage allowance ends.
+
 ## Architecture and feasibility
 
 ```mermaid
@@ -72,7 +74,7 @@ With Compose running, `python3 tests/compose_e2e.py` checks all scenarios and pe
 - The demo service writes and recorder delivery are not atomic. The recorder retries transient delivery failures using stable event IDs, but an unrecoverable recorder outage can leave a service-side change without a Chronos event. Production instrumentation would need a transactional outbox.
 - The local API has no authentication and permits cross-origin requests. Bind or isolate the Compose network before using it outside a trusted development machine.
 
-See [architecture](docs/ARCHITECTURE.md), [debugging guide](docs/DEBUGGING.md), [benchmark report](docs/BENCHMARK.md), [deployment plan](docs/DEPLOYMENT.md), and [demo script](docs/DEMO.md).
+See [architecture](docs/ARCHITECTURE.md), [debugging guide](docs/DEBUGGING.md), [benchmark report](docs/BENCHMARK.md), [deployment guide](docs/DEPLOYMENT.md), and [demo script](docs/DEMO.md).
 
 ## Repository map
 
@@ -86,7 +88,7 @@ See [architecture](docs/ARCHITECTURE.md), [debugging guide](docs/DEBUGGING.md), 
 | `src/bin/bench.rs` | Repeatable throughput, replay, storage and resource measurements |
 | `web/src/` | React console and visual projections |
 | `tests/e2e.py`, `tests/compose_e2e.py` | Seven local and seven Compose HTTP/SQLite scenarios, plus restart persistence |
-| `docs/LINKEDIN.md` | Launch post draft to publish after adding a repository URL |
+| `Dockerfile.demo`, `scripts/chronos-demo` | One-container deployment with concurrent processes and persistent SQLite data |
 
 ## Computer science model
 
