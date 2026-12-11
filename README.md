@@ -4,6 +4,8 @@ Chronos records events from three concurrent Rust services, persists them in an 
 
 **Live demo:** [chronos-demo-production.up.railway.app](https://chronos-demo-production.up.railway.app). It runs the instrumented services in one container with a persistent volume; the five-container environment below is the reproducible distributed setup. The public demo accepts controlled scenario runs and may be unavailable when its hosting trial or usage allowance ends.
 
+Captured from a live latency run: [overview](docs/images/live-overview.jpg), [replay and state](docs/images/live-replay.jpg), and [failure findings](docs/images/live-findings.jpg).
+
 ## Architecture and feasibility
 
 ```mermaid
