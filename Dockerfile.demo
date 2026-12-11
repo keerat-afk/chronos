@@ -26,5 +26,4 @@ ENV CHRONOS_ENGINE=http://127.0.0.1:8080 \
     CHRONOS_GATEWAY=http://127.0.0.1:8081 \
     PORT=5173
 EXPOSE 5173
-VOLUME /data
 CMD ["/usr/local/bin/chronos-demo"]
