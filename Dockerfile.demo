@@ -1,0 +1,30 @@
+FROM rust:1.100-bookworm AS rust-builder
+WORKDIR /app
+COPY Cargo.toml Cargo.lock ./
+COPY src ./src
+RUN cargo build --release --bins
+
+FROM node:24-alpine AS web-builder
+WORKDIR /app
+COPY web/package.json web/package-lock.json ./
+RUN npm ci
+COPY web/ ./
+RUN npm run build
+
+FROM caddy:2-alpine AS caddy-source
+
+FROM debian:bookworm-slim
+RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates && rm -rf /var/lib/apt/lists/*
+COPY --from=rust-builder /app/target/release/chronos-engine /usr/local/bin/
+COPY --from=rust-builder /app/target/release/chronos-service /usr/local/bin/
+COPY --from=web-builder /app/dist /srv
+COPY --from=caddy-source /usr/bin/caddy /usr/local/bin/caddy
+COPY web/Caddyfile /etc/caddy/Caddyfile
+COPY scripts/chronos-demo /usr/local/bin/chronos-demo
+RUN chmod +x /usr/local/bin/chronos-demo && mkdir -p /data
+ENV CHRONOS_ENGINE=http://127.0.0.1:8080 \
+    CHRONOS_GATEWAY=http://127.0.0.1:8081 \
+    PORT=5173
+EXPOSE 5173
+VOLUME /data
+CMD ["/usr/local/bin/chronos-demo"]

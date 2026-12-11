@@ -1,14 +1,42 @@
-# Public demo deployment
+# Live demo deployment
 
-The local `compose.yaml` remains the reproducible development environment. The web image now builds React assets and serves them through Caddy, which proxies REST and WebSocket requests to the Rust services. The proxy rejects direct write requests to `/api`; recording new demo runs goes through `/demo/run`.
+The production demo uses `Dockerfile.demo`. It runs the engine, gateway, inventory, payment, and Caddy as five concurrent processes in one container. Caddy serves the built React dashboard and proxies `/api` and `/demo` to the local Rust processes. The three SQLite files live in `/data`, which must be backed by a persistent volume. If any process exits, the launcher stops the others so the platform can restart the entire container.
 
-## Railway plan
+This packaging is intended for a small public demo on a one-service host. It retains real HTTP communication and asynchronous work, but the services share a machine and failure domain. Use `compose.yaml` to reproduce the five-container distributed environment locally. `compose.railway.yaml` is an optional five-service Railway layout for plans with enough service and volume capacity.
 
-1. Import `compose.railway.yaml` into a Railway project connected to `keerat-afk/chronos`.
-2. Verify five services were created: engine, gateway, inventory, payment, and web. Each Rust service uses the root Dockerfile; web uses `web/Dockerfile`.
-3. Verify each service's command, port, and environment variables match the Compose file. Railway's private DNS names should resolve as `SERVICE.railway.internal`.
-4. Attach persistent volumes at `/data` to engine, inventory, and payment. Verify database files remain after restarting those services.
-5. Generate a public domain for **web only** and target its listening port. Leave the other four services on private networking.
-6. Run normal and failure scenarios through the public web URL. Verify `/api/runs` returns the new run after a restart, the WebSocket reconnects, and replay state changes with the cursor.
+## Local production smoke test
 
-This configuration is prepared but needs a Railway account connection and a deployment verification before it can be called live. Railway's trial and free plans have usage limits; a sustained public demo may require a paid plan. This single-writer SQLite design is suitable for a small demonstration, not a highly available service.
+```sh
+docker build -f Dockerfile.demo -t chronos:demo .
+docker run --rm -p 5174:5173 -v chronos_demo_data:/data chronos:demo
+```
+
+Open `http://localhost:5174`. A second terminal can check the proxy and record a run:
+
+```sh
+curl http://localhost:5174/api/runs
+curl -X POST http://localhost:5174/demo/run \
+  -H 'content-type: application/json' -d '{"scenario":"normal"}'
+```
+
+## Railway
+
+The following uses the official Railway CLI and uploads the current checkout. Set up the service before the first upload because the repository also contains the local Rust-only `Dockerfile`.
+
+```sh
+npm install -g @railway/cli
+railway login
+railway init --name chronos-demo
+railway add --service chronos-demo \
+  --variables PORT=5173 \
+  --variables RAILWAY_DOCKERFILE_PATH=Dockerfile.demo
+railway volume add --service chronos-demo --mount-path /data
+railway up --service chronos-demo
+railway domain --service chronos-demo --port 5173
+```
+
+Use the generated `*.up.railway.app` URL for the dashboard. Only port 5173 should have a public domain. The Rust processes listen on 8080–8083 inside the container. The public proxy rejects direct write methods to `/api`; `/demo/run` remains available for controlled scenarios.
+
+After deployment, verify the dashboard, `/api/runs`, all seven demo scenarios, replay cursor changes, and WebSocket updates. Restart the service and confirm recorded runs persist in the mounted volume. If the host is on a resource-limited plan, monitor usage and storage growth; this demo has no user authentication or admission control.
+
+Railway's trial and free plans have changing usage limits. Check [Railway's current plan details](https://docs.railway.com/pricing/free-plan) before relying on the public URL long term. The single-writer SQLite engine and co-located services are not a highly available deployment.
