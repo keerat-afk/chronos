@@ -1,61 +1,136 @@
-# Subsystem guide and independent debugging
+# Debugging Chronos independently
 
-## Causal recording (`src/clock.rs`, `src/model.rs`, `src/bin/service.rs`)
+Start with a single synthetic order. Check the observation at each boundary before moving to the next one. The [architecture guide](ARCHITECTURE.md) explains the guarantees behind these checks.
 
-**Why:** Wall clocks cannot establish order across independent processes. The recorder needs enough information to distinguish a dependency from concurrency.
+## Get a reproducible reference
 
-**How:** `Clock::tick` increments the Lamport scalar and local vector component. `Clock::receive` merges a remote vector and scalar, then increments. Each HTTP request carries the last event ID, clocks, OpenTelemetry trace and span IDs. `Service::event` emits an immutable event before returning the new context. A worker uses a request-specific vector component so two overlapping operations can be concurrent even within one service. The demo services create OpenTelemetry spans and propagate the parent span context across HTTP. The stdout exporter displays the same trace IDs that appear in recorded events.
+Run the shell examples from the repository root in the same terminal. They use a local Compose stack, `curl` with `--json` support and `jq`. If you already have this version running, skip the first two commands. Choose the ports of your own test stack if the defaults are occupied.
 
-**Concepts:** Lamport clocks, vector clocks, asynchronous programming, distributed concurrency, trace propagation.
+```sh
+docker compose build engine web
+docker compose up -d --no-build
+api="http://127.0.0.1:${CHRONOS_ENGINE_PORT:-8080}/api"
+gateway="http://127.0.0.1:${CHRONOS_GATEWAY_PORT:-8081}"
+curl -fsS "$api/health"
+curl -fsS "$gateway/health"
+```
 
-**Debug without AI:** Run `cargo test clock`; call `/api/runs/{id}/events` and inspect the `parents`, `lamport`, `vector`, `trace_id` and `span_id` fields. For each edge `p → e`, verify `p.lamport < e.lamport`. Compare vector clocks componentwise. Check service stdout for OpenTelemetry spans with the same trace ID.
+After both services respond, record a checkout. The expected application failure is part of the demonstration. The gateway should still return HTTP success and a run ID.
 
-## Persistent log (`src/store.rs`, `src/bin/engine.rs`)
+```sh
+order=$(curl -fsS --json '{"scenario":"wrong_total"}' "$gateway/demo/run")
+printf '%s\n' "$order" | jq '{run_id, order_id, success, completed}'
+id=$(printf '%s\n' "$order" | jq -er '.run_id')
+run="$api/runs/$id"
+curl -fsS "$run/stats" | jq
+last=$(curl -fsS "$run/stats" | jq -er '.events')
+```
 
-**Why:** A replay needs a durable source of truth and must survive process restarts.
+Expect `success` and `completed` to be false, `sealed` to be true, and a positive event count. If a command fails, read the error with `curl -sS -i`. For a completely independent fixture, `python3 tests/e2e.py` builds the local binaries and uses temporary databases and ports.
 
-**How:** `Store::append` inserts immutable JSON into indexed SQLite tables and rejects conflicting duplicate IDs. SQLite WAL and a busy timeout coordinate concurrent HTTP writers. The Axum engine accepts events over HTTP, broadcasts additions over WebSocket, and exposes runs, events, state and analysis over REST. `Arc<Store>` shares the store; `Mutex<Connection>` prevents unsafe concurrent use of one SQLite handle. Rust ownership and heap allocation through `Arc` avoid copying the database handle into every task. The mutex is held only for short synchronous DB operations; high-throughput deployments would move writes to a dedicated worker.
+## 1. Recorder and clocks
 
-**Concepts:** append-only logs, event sourcing, memory management, async I/O, backpressure, fault tolerance through durable storage and idempotent retries.
+[The recorder](../src/bin/service.rs) calls `Clock::tick` before each observation. On receive, [the clock](../src/clock.rs) merges the upstream vector and Lamport scalar before advancing. The recorder carries the upstream event ID into the child. A single trace can contain many spans and tasks.
 
-**Debug without AI:** `sqlite3 chronos.db '.schema'`, then `SELECT id,run_id FROM events LIMIT 10;`. Verify a duplicate POST returns `{ "inserted": false }`; a changed payload with the same ID must fail. Use `/api/health` to separate engine availability from demo failures.
+```sh
+curl -fsS "$run/events?offset=0&limit=8" |
+  jq '.[] | {id,service,kind,lamport,vector,parents,trace_id,span_id}'
+docker compose logs --tail=80 gateway inventory payment
+cargo test --lib clock::
+python3 tests/capture_e2e.py
+```
 
-## Replay and snapshots (`src/replay.rs`, `src/store.rs`)
+For every parent, check that the child's Lamport number is higher and each parent vector component is present at an equal or higher value, with at least one strict increase somewhere. The process test's `check_trace` also checks source lines, call pairs and task identity. When recording stops, inspect the service response and the engine logs. A rejected input stops delivery immediately. Transient failures allow up to three attempts with the same ID.
 
-**Why:** Users need the exact recorded state at any point without re-running external dependencies.
+[Capture policy](../src/capture.rs) runs in the engine's `append` handler. Check `CHRONOS_SERVICES` on the engine, the 64 KiB HTTP body limit, the object shape of `detail` and the optional `detail.schema_version` of 1. The on-disk schema has a separate version. The policy can mask a value before both storage and streaming. Keep credentials and personal data out of recorder inputs even when debugging the policy.
 
-**How:** `ordered` validates parent IDs and Lamport monotonicity, then uses Kahn's DAG algorithm. The pure `apply` reducer handles set/delete effects. `Store::seal` builds full snapshots every 16 steps and deltas every 4 steps. `Store::state_at` loads the nearest full snapshot, applies later deltas and replays any remaining events. The cursor is the number of applied events, so cursor 0 is the initial state. Stored effects are deterministic for a fixed log and reducer version. HTTP responses, SQL results, wall time and process scheduling are external nondeterminism, recorded as events but never re-executed by replay.
+## 2. Gateway, payment queue and stock
 
-**Concepts:** DAGs, state machines, deterministic replay of effects, incremental snapshots.
+For a new `wrong_total` run the gateway records the discount at event 5 and the quote at event 6. Follow the total from the gateway through the [payment worker](../src/bin/service/jobs.rs) to the final failure.
 
-**Debug without AI:** `cargo test replay` and `cargo test store`; compare `/api/runs/{id}/state?cursor=N` against manual application of the first N ordered event effects. Delete rows from `snapshots` in a copy of the DB and compare results: the log should reconstruct the same state. A missing parent produces an explicit error from `/events` and `/seal`.
+```sh
+curl -fsS "$run/events" |
+  jq '.[] | select(.effect or .detail.message_id) |
+      {service,kind,effect,message:.detail.message_id,task:.detail.task_id}'
+curl -fsS "$run/state?compact=true" |
+  jq '.state | {quote:.["gateway/total_cents"],charge:.["payment/charged_cents"]}'
+cargo test --bin chronos-service
+```
 
-## Analysis (`src/analysis.rs`)
+Both amounts should be 5,000 cents. If the charge is missing, follow `task_scheduled` to `task_started` by message ID. In `dispatch`, a producer can wait for queue space or acknowledgement. In `capture`, a constraint failure rolls back the ledger write. An authorization may remain. A successful `spool` records a temporary receipt beside the test database and removes it. A process exit between these operations can leave a file.
 
-**Why:** A failing request may be downstream of an earlier fault in another service.
+For `race`, look for two inventory requests that read ten boxes and each write nine. For `latency`, compare the recorded 300 ms gateway deadline with the 650 ms injected delay. The inventory task can finish after the caller gives up. See the [fault table](DEMO.md) for expected SQL outcomes.
 
-**How:** `analyze` indexes events by ID, walks ancestors, and emits evidence-linked findings for explicit faults, timeout cascades, concurrent writes, order completion without causal evidence of inventory and payment, and failed orders that retain a reservation. For the controlled latency mode, the root delay is correlated by trace ID and recorded time because a timeout can occur before the delayed worker replies. A finding is a heuristic, not a proof of unique cause.
+## 3. Durable log, snapshots and recovery
 
-**Concepts:** graph traversal, vector-clock concurrency, state invariants, causal inference limits.
+[Store](../src/store.rs) serializes operations on one connection. [The log](../src/store/log.rs) checks the digest and indexed event identity when decoding. [The projection](../src/store/projection.rs) applies changes after the most recent usable full checkpoint.
 
-**Debug without AI:** Run each scenario through `tests/e2e.py`; query `/api/runs/{id}/findings`. Follow `root_event` and `evidence` IDs in the event list. Inspect the `order_completed` ancestor chain to verify invariants. A missing expected finding often means an event was never recorded or a dependency edge was omitted.
+```sh
+curl -fsS "$run/state?compact=true&cursor=4" | jq '{cursor,checkpoint_cursor,state}'
+curl -fsS "$run/state?compact=true&cursor=5" | jq '{cursor,checkpoint_cursor,state}'
+curl -fsS "$run/verify" | jq
+cargo test --test storage
+cargo test --lib replay::
+```
 
-## Controlled demo (`src/bin/service.rs`, `compose.yaml`)
+For this recording both seeks start at checkpoint 4. The first state lacks `gateway/discount_cents`. The second contains zero. A key set to JSON `null` is present, so check membership before comparing values. A missing delta can force a longer replay. A checksum error requires investigation even if another cursor opens normally.
 
-**Why:** Repeatable local faults exercise real communication and storage paths without affecting external systems.
+Use the following read-only checks on a file created by a native engine, or a consistent SQLite backup of the Compose engine volume. Substitute the path of the file containing the run above.
 
-**How:** Gateway calls inventory and payment concurrently. Inventory and payment use local SQLite. Latency sleeps in an inventory handler, outage fails payment, drop suppresses a gateway send, database failure stops an inventory write, race uses two overlapping read-then-write requests, and inconsistent completes an order despite failed payment. All faults are limited to run-scoped data in the local demo. A per-run barrier ensures both race workers read stock before either writes. The race intentionally splits read and write without a transaction; both workers overwrite the same stock count. Normal operations also run on separate service processes in Compose.
+```sh
+db=chronos.db
+sqlite3 -readonly "$db" 'PRAGMA quick_check'
+sqlite3 -readonly "$db" 'PRAGMA user_version'
+sqlite3 -readonly "$db" "SELECT cursor,full,length(payload) FROM snapshots WHERE run_id='$id' ORDER BY cursor LIMIT 8"
+```
 
-**Concepts:** concurrency, races, timeouts, network failure, distributed state machines.
+Expect `ok` and schema version 2. Avoid copying the main file alone while a WAL writer is active. Test recovery on a backup. A new seal can rebuild derived rows if the original events and receipt are intact. Restore corrupted source events from a known good backup. [The storage tests](../tests/storage.rs) exercise migration rollback, interrupted writers, a missing snapshot, checksum failures, null values and seek bounds.
 
-**Debug without AI:** `docker compose logs gateway inventory payment`; run `python3 tests/e2e.py` without Docker. Inspect `inventory.db` and `payment.db` with `sqlite3`. Compare the `normal` and `race` runs' stock events: a lost update appears when two writes both start from quantity 10.
+## 4. Analysis and CQL
 
-## Console (`web/src/App.tsx`, `web/src/components/`, `web/src/style.css`)
+[Analysis](../src/analysis.rs) groups findings by evidence. [The slicer](../src/evidence.rs) follows parent IDs and declared reads. [CQL](../src/cql.rs) lexes and validates a single statement before executing it against a run.
 
-**Why:** The causal log is hard to reason about as raw JSON.
+```sh
+curl -fsS "$run/findings" | jq '.[] | {kind,root_event,evidence}'
+curl -fsS "$run/explain?cursor=$last" |
+  jq '{summary,path,confidence,alternatives}'
+curl -fsS --json '{"query":"FIRST CHANGE \"gateway/discount_cents\""}' "$run/query" |
+  jq '.result.cursor'
+curl -fsS --json '{"query":"DIFF 4 6"}' "$run/query" |
+  jq '.result.changes'
+cargo test --lib cql::
+cargo test --test investigation
+```
 
-**How:** React fetches runs, events, findings and cursor state from the engine. A WebSocket signals new events and triggers a durable refresh. The graph uses parent edges; the timeline and cursor use the engine's topological order. The topology derives service status from events applied up to the cursor. The inspector shows reducer state, and the comparison aligns normal/fault timelines by event sequence. The UI never invents counters or traces.
+Expect a path from event 5 to the final failure. Inspect the effect, `detail.expected_cents` and `detail.reads` at each step. A timing-only timeout match may appear in findings without a dependency edge. For an ambiguous read, inspect the candidate writers' vectors. Their order in a list cannot resolve the value seen by the reader.
 
-**Concepts:** projections over event-sourced data, interactive state machines, streaming updates.
+CQL syntax diagnostics report UTF-8 byte offsets. Use double-quoted names, plain integer cursors and one statement of at most 1,024 bytes. `STATE AT 0` is valid. `BEFORE 0` is invalid because there is no event zero. `PRECEDING EXCEPTION` requires an explicit exception, such as one recorded by `job_failure`.
 
-**Debug without AI:** `cd web && npm run dev`; inspect browser Network for `/api` and `/demo` requests and the `/api/ws` socket. Verify the cursor request changes with slider movement. `npm run build` catches TypeScript and bundling errors.
+## 5. Branch fidelity and reproduction
+
+[The runner](../src/lab/mod.rs) checks the unchanged model before publishing an experiment. This example writes a child to the local Chronos log. No checkout service receives another order.
+
+```sh
+curl -fsS "$run/interventions?cursor=4" | jq '.[].kind'
+branch=$(curl -fsS --json '{"cursor":4,"label":"Apply promotion","intervention":{"kind":"discount_cents","value":500}}' "$run/fork")
+printf '%s\n' "$branch" | jq '{before,after,first_divergence,minimum,control_path,branch_path}'
+child=$(printf '%s\n' "$branch" | jq -er '.id')
+curl -fsS "$run/compare/$child" | jq '.changes'
+curl -fsS "$api/runs/$child/verify" | jq
+python3 tests/lab_e2e.py
+```
+
+Expect first divergence at model event 5, a completed order, a 4,500-cent charge and `reproduced` set to true. For this repair, [the subset search](../src/lab/minimize.rs) runs the empty set and the single discount edit. Nested branches compare their minimum edits with the root plan. A model path uses model positions. The recorded parent can contain additional HTTP, SQL and file observations.
+
+When no options appear, inspect `lab_enabled`, `sealed`, the scenario, the quote prefix and the checkpoint. Only 0 and 4 are supported. A fidelity failure means the unchanged [state machine](../src/lab/sandbox.rs) produced a different final map. Compare its plan with the original payment, stock and job effects. For a reproduction failure after an upgrade, compare the saved `model_sha256` with the original build's `sandbox.rs`. Run the matching build against a copy of the recording. The laboratory test stops the checkout services, compares service files and verifies persisted branches after killing and restarting its own engine.
+
+## 6. Studio and live updates
+
+[Studio](STUDIO.md) reads durable HTTP results and coalesces WebSocket refreshes. In browser Network tools, inspect the `/api/ws` upgrade, `/api/runs`, event pages and compact state responses. Event 97 belongs to the page at offset 96. Check `detail.source` for missing source text. The flame graph needs a matching call and return in the displayed page.
+
+```sh
+npm --prefix web test
+STUDIO_URL=http://127.0.0.1:5173 npm --prefix web run smoke
+```
+
+The smoke test needs Chrome or a Chromium executable selected with `CHROME_BIN`. It records a fresh synthetic order and creates a local branch. A proxy returning HTTP 405 on a lab action may be running the public configuration. Keep the public proxy read-only and use the local Compose configuration for experiments.

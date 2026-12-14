@@ -1,12 +1,18 @@
+//! SQLite log and replay projection. Cursors count applied events. Page offsets
+//! count skipped events. All public reads validate that the run exists.
+mod log;
+mod projection;
+
 use crate::{
-    model::{AppState, Event, ReplayView, Run},
+    model::{AppState, Effect, Event, ReplayView, Run},
     replay::{apply, ordered},
 };
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, ensure};
+use projection::project;
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
-use serde_json::{Value, from_str, to_string};
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use std::{
-    collections::BTreeMap,
     sync::Mutex,
     time::{SystemTime, UNIX_EPOCH},
 };
@@ -18,34 +24,48 @@ pub fn now_ms() -> u64 {
         .as_millis() as u64
 }
 
+/// Each instance serializes access to a single connection. The HTTP layer runs
+/// these synchronous methods on blocking workers.
 pub struct Store {
     conn: Mutex<Connection>,
     path: String,
 }
 
-fn load_events(conn: &Connection, run_id: &str) -> Result<Vec<Event>> {
-    let exists: Option<i64> = conn
-        .query_row("SELECT 1 FROM runs WHERE id=?1", [run_id], |r| r.get(0))
-        .optional()?;
-    if exists.is_none() {
-        bail!("unknown run");
-    }
-    let mut stmt = conn.prepare("SELECT payload FROM events WHERE run_id=?1")?;
-    let strings = stmt
-        .query_map([run_id], |r| r.get::<_, String>(0))?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
-    strings.into_iter().map(|s| Ok(from_str(&s)?)).collect()
+fn sealed(db: &Connection, id: &str) -> Result<bool> {
+    db.prepare_cached("SELECT sealed FROM runs WHERE id=?")?
+        .query_row([id], |row| row.get(0))
+        .optional()?
+        .context("unknown run")
+}
+
+fn total(db: &Connection, id: &str) -> Result<usize> {
+    let sql = if sealed(db, id)? {
+        "SELECT total FROM receipts WHERE run_id=?"
+    } else {
+        "SELECT COUNT(*) FROM events WHERE run_id=?"
+    };
+    Ok(db.prepare_cached(sql)?.query_row([id], |row| row.get(0))?)
+}
+
+fn seal(db: &Connection, id: &str) -> Result<usize> {
+    ensure!(
+        db.execute("UPDATE runs SET sealed=1 WHERE id=?", [id])? == 1,
+        "unknown run"
+    );
+    project(db, id, false)
 }
 
 impl Store {
     pub fn open(path: &str) -> Result<Self> {
-        let conn = Connection::open(path)?;
+        let mut conn = Connection::open(path)?;
         conn.busy_timeout(std::time::Duration::from_secs(5))?;
-        conn.execute_batch("PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON;
-          CREATE TABLE IF NOT EXISTS runs(id TEXT PRIMARY KEY, scenario TEXT NOT NULL, created_ms INTEGER NOT NULL, sealed INTEGER NOT NULL DEFAULT 0);
-          CREATE TABLE IF NOT EXISTS events(id TEXT PRIMARY KEY, run_id TEXT NOT NULL REFERENCES runs(id), payload TEXT NOT NULL, inserted_ms INTEGER NOT NULL);
-          CREATE INDEX IF NOT EXISTS idx_events_run ON events(run_id);
-          CREATE TABLE IF NOT EXISTS snapshots(run_id TEXT NOT NULL REFERENCES runs(id), cursor INTEGER NOT NULL, full INTEGER NOT NULL, payload TEXT NOT NULL, PRIMARY KEY(run_id,cursor));")?;
+        conn.execute_batch(
+            "PRAGMA journal_mode=WAL;
+             PRAGMA foreign_keys=ON;
+             PRAGMA synchronous=FULL;
+             PRAGMA cache_size=-16384;",
+        )?;
+        log::migrate(&mut conn)?;
         Ok(Self {
             conn: Mutex::new(conn),
             path: path.into(),
@@ -79,142 +99,267 @@ impl Store {
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?)
     }
-    pub fn append(&self, event: &Event) -> Result<bool> {
-        if event.id.is_empty()
-            || event.run_id.is_empty()
-            || event.service.is_empty()
-            || event.lamport == 0
-        {
-            bail!("invalid event fields");
-        }
-        if event.vector.get(&event.service).copied().unwrap_or(0) == 0 {
-            bail!("event vector lacks local clock");
-        }
-        let payload = to_string(event)?;
-        let mut conn = self.conn.lock().unwrap();
-        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let existing: Option<String> = tx
-            .query_row(
-                "SELECT payload FROM events WHERE id=?1",
-                [event.id.as_str()],
-                |r| r.get(0),
-            )
-            .optional()?;
-        if let Some(previous) = existing {
-            if previous == payload {
-                return Ok(false);
-            }
-            bail!("conflicting duplicate event ID");
-        }
-        let sealed: Option<i64> = tx
-            .query_row(
-                "SELECT sealed FROM runs WHERE id=?1",
-                [event.run_id.as_str()],
-                |r| r.get(0),
-            )
-            .optional()?;
-        match sealed {
-            None => bail!("unknown run"),
-            Some(1) => bail!("run is sealed"),
-            _ => {}
-        }
+
+    /// Publish a complete, verified projection and its provenance atomically.
+    pub fn insert_branch(
+        &self,
+        id: &str,
+        scenario: &str,
+        events: &[Event],
+        metadata: &Value,
+    ) -> Result<()> {
+        ensure!(
+            events.iter().all(|e| e.run_id == id),
+            "branch event identity mismatch"
+        );
+        let mut db = self.conn.lock().unwrap();
+        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
         tx.execute(
-            "INSERT INTO events(id,run_id,payload,inserted_ms) VALUES(?1,?2,?3,?4)",
-            params![event.id, event.run_id, payload, now_ms()],
+            "INSERT INTO runs(id,scenario,created_ms) VALUES(?,?,?)",
+            params![id, scenario, now_ms()],
+        )?;
+        ensure!(
+            log::insert_batch(&tx, events)? == events.len(),
+            "duplicate branch event"
+        );
+        seal(&tx, id)?;
+        tx.execute(
+            "INSERT INTO branches(run_id,metadata) VALUES(?,?)",
+            params![id, serde_json::to_string(metadata)?],
         )?;
         tx.commit()?;
-        Ok(true)
+        Ok(())
     }
-    pub fn events(&self, run_id: &str) -> Result<Vec<Event>> {
-        let conn = self.conn.lock().unwrap();
-        load_events(&conn, run_id)
+    pub fn is_sealed(&self, id: &str) -> Result<bool> {
+        sealed(&self.conn.lock().unwrap(), id)
     }
-    pub fn ordered_events(&self, run_id: &str) -> Result<Vec<Event>> {
-        ordered(&self.events(run_id)?)
-    }
-    pub fn seal(&self, run_id: &str) -> Result<usize> {
-        let mut conn = self.conn.lock().unwrap();
-        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let count = tx.execute("UPDATE runs SET sealed=1 WHERE id=?1", [run_id])?;
-        if count == 0 {
-            bail!("unknown run");
+
+    /// The run key is authoritative, even if the JSON has been damaged.
+    pub fn branch(&self, id: &str) -> Result<Option<Value>> {
+        let db = self.conn.lock().unwrap();
+        let (kind,raw):(String,Option<String>)=db.query_row(
+            "SELECT r.scenario,b.metadata FROM runs r LEFT JOIN branches b ON r.id=b.run_id WHERE r.id=?",
+            [id],|row|Ok((row.get(0)?,row.get(1)?)))?;
+        let meta = raw
+            .as_deref()
+            .map(serde_json::from_str::<Value>)
+            .transpose()?;
+        if kind == "experiment" {
+            let m = meta.as_ref().context("missing experiment metadata")?;
+            ensure!(
+                m["id"] == id && m["parent_id"].as_str().is_some_and(|p| p != id),
+                "invalid branch identity"
+            );
         }
-        let events = ordered(&load_events(&tx, run_id)?)?;
-        tx.execute("DELETE FROM snapshots WHERE run_id=?1", [run_id])?;
-        let mut state = AppState::new();
-        let mut previous = AppState::new();
-        for (i, event) in events.iter().enumerate() {
-            apply(&mut state, event);
-            let cursor = i + 1;
-            if cursor % 4 == 0 || cursor == events.len() {
-                let full = cursor % 16 == 0 || cursor == 4;
-                let data = if full {
-                    serde_json::to_value(&state)?
-                } else {
-                    let mut delta = BTreeMap::<String, Option<Value>>::new();
-                    for key in state.keys().chain(previous.keys()) {
-                        if state.get(key) != previous.get(key) {
-                            delta.insert(key.clone(), state.get(key).cloned());
-                        }
-                    }
-                    serde_json::to_value(delta)?
-                };
-                tx.execute(
-                    "INSERT INTO snapshots(run_id,cursor,full,payload) VALUES(?1,?2,?3,?4)",
-                    params![run_id, cursor, if full { 1 } else { 0 }, to_string(&data)?],
-                )?;
-                previous = state.clone();
-            }
+        Ok(meta)
+    }
+    pub fn branches(&self) -> Result<Vec<Value>> {
+        let db = self.conn.lock().unwrap();
+        let mut stmt = db.prepare("SELECT metadata FROM branches ORDER BY rowid")?;
+        let mut rows = stmt.query([])?;
+        let mut entries = vec![];
+        while let Some(row) = rows.next()? {
+            entries.push(serde_json::from_str(row.get_ref(0)?.as_str()?)?);
         }
+        Ok(entries)
+    }
+    /// Identical redelivery is a no-op even after a run seals.
+    pub fn append(&self, event: &Event) -> Result<bool> {
+        Ok(self.append_batch(std::slice::from_ref(event))? == 1)
+    }
+    /// One transaction for the entire batch. Returns the number of new events.
+    pub fn append_batch(&self, events: &[Event]) -> Result<usize> {
+        let mut db = self.conn.lock().unwrap();
+        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let added = log::insert_batch(&tx, events)?;
         tx.commit()?;
-        Ok(events.len())
+        Ok(added)
     }
-    pub fn state_at(&self, run_id: &str, cursor: usize) -> Result<ReplayView> {
-        let conn = self.conn.lock().unwrap();
-        let events = ordered(&load_events(&conn, run_id)?)?;
-        if cursor > events.len() {
-            bail!("cursor exceeds event count");
+    /// Look up SHA-256 of the compact JSON encoding of the complete event.
+    pub fn event_by_digest(&self, digest: &[u8; 32]) -> Result<Event> {
+        log::by_digest(&self.conn.lock().unwrap(), digest)
+    }
+    /// Validate and visit a consistent history in cursor order without allocating a
+    /// Vec<Event>. The callback runs under the connection lock and must not re-enter Store.
+    pub fn visit_ordered(
+        &self,
+        id: &str,
+        mut visit: impl FnMut(&Event) -> Result<()>,
+    ) -> Result<()> {
+        let db = self.conn.lock().unwrap();
+        sealed(&db, id)?;
+        log::scan(&db, id, |item| visit(item.event))
+    }
+    pub fn events(&self, id: &str) -> Result<Vec<Event>> {
+        log::all(&self.conn.lock().unwrap(), id)
+    }
+    pub fn ordered_events(&self, id: &str) -> Result<Vec<Event>> {
+        self.page(id, 0, usize::MAX)
+    }
+    /// Validate the immutable source log and replace its derived projection.
+    /// Re-sealing requires the same ordered event digest.
+    pub fn seal(&self, id: &str) -> Result<usize> {
+        let mut db = self.conn.lock().unwrap();
+        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let count = seal(&tx, id)?;
+        tx.commit()?;
+        Ok(count)
+    }
+    pub fn count(&self, id: &str) -> Result<usize> {
+        total(&self.conn.lock().unwrap(), id)
+    }
+    /// Indexed cursor range on sealed runs. A live run still sorts in memory.
+    pub fn page(&self, id: &str, offset: usize, limit: usize) -> Result<Vec<Event>> {
+        let db = self.conn.lock().unwrap();
+        if !sealed(&db, id)? {
+            return Ok(ordered(&log::all(&db, id)?)?
+                .into_iter()
+                .skip(offset)
+                .take(limit)
+                .collect());
         }
-        let mut state = AppState::new();
-        let mut applied = 0usize;
-        let mut checkpoint_cursor = 0usize;
-        let full: Option<(usize,String)> = conn.query_row("SELECT cursor,payload FROM snapshots WHERE run_id=?1 AND cursor<=?2 AND full=1 ORDER BY cursor DESC LIMIT 1",params![run_id,cursor],|r|Ok((r.get(0)?,r.get(1)?))).optional()?;
-        if let Some((at, payload)) = full {
-            state = from_str(&payload)?;
-            applied = at;
-            checkpoint_cursor = at;
+        let n = total(&db, id)?.saturating_sub(offset).min(limit);
+        log::range(&db, id, offset, n)
+    }
+    pub fn search(&self, id: &str, q: &str, limit: usize) -> Result<Vec<(usize, Event)>> {
+        let db = self.conn.lock().unwrap();
+        let needle = q.to_lowercase();
+        if !sealed(&db, id)? {
+            return Ok(ordered(&log::all(&db, id)?)?
+                .into_iter()
+                .enumerate()
+                .filter(|(_, event)| projection::label(event).contains(&needle))
+                .take(limit)
+                .map(|(i, e)| (i + 1, e))
+                .collect());
         }
-        let mut stmt = conn.prepare("SELECT cursor,payload FROM snapshots WHERE run_id=?1 AND cursor>?2 AND cursor<=?3 AND full=0 ORDER BY cursor")?;
-        let deltas = stmt
-            .query_map(params![run_id, applied, cursor], |r| {
-                Ok((r.get::<_, usize>(0)?, r.get::<_, String>(1)?))
-            })?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-        for (at, payload) in deltas {
-            let delta: BTreeMap<String, Option<Value>> = from_str(&payload)?;
-            for (key, value) in delta {
-                match value {
-                    Some(v) => {
-                        state.insert(key, v);
-                    }
-                    None => {
-                        state.remove(&key);
-                    }
+        log::matches(&db, id, &needle, limit, |_| true)
+    }
+    /// One-based cursor for an exact kind, optionally constrained by detail.function.
+    pub fn locate(&self, id: &str, kind: &str, function: Option<&str>) -> Result<Option<usize>> {
+        let db = self.conn.lock().unwrap();
+        let accept = |event: &Event| {
+            event.kind == kind
+                && function
+                    .is_none_or(|f| event.detail.get("function").and_then(Value::as_str) == Some(f))
+        };
+        if !sealed(&db, id)? {
+            return Ok(ordered(&log::all(&db, id)?)?
+                .iter()
+                .position(accept)
+                .map(|i| i + 1));
+        }
+        let needle = format!("\n{}\n", kind.to_lowercase());
+        Ok(log::matches(&db, id, &needle, 1, accept)?
+            .pop()
+            .map(|(pos, _)| pos))
+    }
+    /// First actual change to a fully-qualified service/key, ignoring no-op writes.
+    pub fn first_change(&self, id: &str, key: &str) -> Result<Option<usize>> {
+        let db = self.conn.lock().unwrap();
+        if !sealed(&db, id)? {
+            let mut state = AppState::new();
+            for (i, event) in ordered(&log::all(&db, id)?)?.iter().enumerate() {
+                if projection::change_key(&state, event).as_deref() == Some(key) {
+                    return Ok(Some(i + 1));
                 }
+                apply(&mut state, event);
             }
-            applied = at;
-            checkpoint_cursor = at;
+            return Ok(None);
         }
-        drop(stmt);
-        drop(conn);
-        for event in &events[applied..cursor] {
-            apply(&mut state, event);
+        let mut stmt = db.prepare_cached(
+            "SELECT cursor FROM projection WHERE run_id=? AND changed=? ORDER BY cursor LIMIT 1",
+        )?;
+        Ok(stmt.query_row(params![id, key], |r| r.get(0)).optional()?)
+    }
+    pub fn checkpoints(&self, id: &str) -> Result<Vec<usize>> {
+        self.checkpoints_page(id, usize::MAX)
+    }
+    /// Return a bounded prefix including the implicit empty state at cursor zero.
+    pub fn checkpoints_page(&self, id: &str, limit: usize) -> Result<Vec<usize>> {
+        let db = self.conn.lock().unwrap();
+        sealed(&db, id)?;
+        if limit == 0 {
+            return Ok(vec![]);
         }
+        let mut stmt =
+            db.prepare("SELECT cursor FROM snapshots WHERE run_id=? ORDER BY cursor LIMIT ?")?;
+        let mut checkpoints = vec![0];
+        let available = (limit - 1).min(i64::MAX as usize);
+        for row in stmt.query_map(params![id, available], |r| r.get::<_, usize>(0))? {
+            checkpoints.push(row?);
+        }
+        Ok(checkpoints)
+    }
+    pub fn stats(&self, id: &str) -> Result<Value> {
+        let db = self.conn.lock().unwrap();
+        let sealed = sealed(&db, id)?;
+        let sql = if sealed {
+            "SELECT total,raw_bytes,compressed_bytes,checkpoints FROM receipts WHERE run_id=?"
+        } else {
+            "SELECT COUNT(*),COALESCE(SUM(raw_size),0),COALESCE(SUM(length(body)),0),0 FROM events WHERE run_id=?"
+        };
+        Ok(db.query_row(sql, [id], |r| {
+            Ok(json!({
+                "events":r.get::<_,usize>(0)?,
+                "raw_bytes":r.get::<_,usize>(1)?,
+                "compressed_bytes":r.get::<_,usize>(2)?,
+                "checkpoints":r.get::<_,usize>(3)?,
+                "sealed":sealed
+            }))
+        })?)
+    }
+    /// Recompute all sealed event, ordering, change-index and checkpoint invariants.
+    pub fn verify(&self, id: &str) -> Result<Value> {
+        let db = self.conn.lock().unwrap();
+        ensure!(sealed(&db, id)?, "verification requires a sealed run");
+        let count = project(&db, id, true)?;
+        let digest: String = db.query_row(
+            "SELECT lower(hex(digest)) FROM receipts WHERE run_id=?",
+            [id],
+            |row| row.get(0),
+        )?;
+        Ok(json!({"ok":true,"verified":true,"events":count,"schema":2,"log_sha256":digest}))
+    }
+    /// Include every ordered ID for callers of the original replay API.
+    pub fn state_at(&self, id: &str, cursor: usize) -> Result<ReplayView> {
+        self.restore(id, cursor, true)
+    }
+    /// Restore state without materializing an ordered ID list. Use page for IDs.
+    pub fn state_fast(&self, id: &str, cursor: usize) -> Result<ReplayView> {
+        self.restore(id, cursor, false)
+    }
+    fn restore(&self, id: &str, cursor: usize, include_ids: bool) -> Result<ReplayView> {
+        let db = self.conn.lock().unwrap();
+        let total = total(&db, id)?;
+        ensure!(cursor <= total, "cursor exceeds event count");
+        let mut ordered_ids = vec![];
+        let (state, checkpoint_cursor) = if sealed(&db, id)? {
+            if include_ids {
+                let mut stmt =
+                    db.prepare("SELECT event_id FROM projection WHERE run_id=? ORDER BY cursor")?;
+                ordered_ids = stmt
+                    .query_map([id], |r| r.get(0))?
+                    .collect::<rusqlite::Result<Vec<_>>>()?;
+                ensure!(ordered_ids.len() == total, "projection incomplete");
+            }
+            projection::restore(&db, id, total, cursor)?
+        } else {
+            let events = ordered(&log::all(&db, id)?)?;
+            let mut state = AppState::new();
+            for event in &events[..cursor] {
+                apply(&mut state, event);
+            }
+            if include_ids {
+                ordered_ids = events.into_iter().map(|e| e.id).collect();
+            }
+            (state, 0)
+        };
         Ok(ReplayView {
             cursor,
-            total: events.len(),
+            total,
             state,
-            ordered_ids: events.iter().map(|e| e.id.clone()).collect(),
+            ordered_ids,
             checkpoint_cursor,
         })
     }
@@ -233,7 +378,7 @@ impl Store {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::{Effect, Vector};
+    use crate::model::Vector;
     use serde_json::json;
     #[test]
     fn durable_snapshots_match_reduction() -> Result<()> {

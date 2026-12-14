@@ -1,97 +1,118 @@
-# Chronos — Distributed Time-Travel Debugging Engine
+# Chronos — The Counterfactual Execution Laboratory
 
-Chronos records events from three concurrent Rust services, persists them in an append-only SQLite log, reconstructs state at any causal step, and explains controlled failures. A React console shows the event timeline, causal graph, service topology, state, and replay controls.
+An order failed, the payment ledger shows a $50 charge and the inventory service reserved a box. **Which earlier decision would have changed the outcome?**
 
-**Live demo:** [chronos-demo-production.up.railway.app](https://chronos-demo-production.up.railway.app). It runs the instrumented services in one container with a persistent volume; the five-container environment below is the reproducible distributed setup. The public demo accepts controlled scenario runs and may be unavailable when its hosting trial or usage allowance ends.
+Chronos records a distributed checkout, reconstructs state at each event and lets you test a proposed fix on a separate timeline. In the pricing example, the gateway recorded a zero discount where the promotion called for $5. A local checkout model first has to reproduce the original final state. Change the discount to 500 cents and compare the resulting order and ledger against the original.
 
-Captured from a live latency run: [overview](docs/images/live-overview.jpg), [replay and state](docs/images/live-replay.jpg), and [failure findings](docs/images/live-findings.jpg).
+[![Chronos Studio comparing a failed $50 checkout with a completed $45 branch](docs/images/studio-compare.png)](docs/DEMO.md)
 
-## Architecture and feasibility
+## Run it locally
+
+Use Docker with Compose v2 and BuildKit. The first build compiles Rust, SQLite and Zstandard and bundles React with local fonts. No cloud account, API key or AI service is required.
+
+```sh
+docker compose build engine web
+docker compose up -d --no-build
+docker compose ps
+```
+
+Open [Chronos Studio](http://127.0.0.1:5173). These commands use loopback ports 5173, 8080 and 8081. If an older checkout is running, use a distinct project, image and ports in the same shell before both commands.
+
+```sh
+export COMPOSE_PROJECT_NAME=chronos-lab-verify CHRONOS_IMAGE=chronos:lab-verify
+export CHRONOS_WEB_PORT=15174 CHRONOS_ENGINE_PORT=18080 CHRONOS_GATEWAY_PORT=18081
+```
+
+That configuration serves [Studio on port 15174](http://127.0.0.1:15174). `docker compose down` stops the current project and keeps its named volumes. Back up databases before upgrading. The v2 engine migrates legacy logs on open. Use this checkout to try the lab. The [earlier public demo](docs/DEPLOYMENT.md) runs a different build.
+
+## Follow one failure
+
+1. Choose **Wrong Total** and press **Record**. Three services execute the order over HTTP. A payment worker commits a synthetic charge to SQLite.
+2. Select the failed order and open **Evidence**. Follow the dependency path back to the discount. **Source** displays the captured Rust call site. **Service timeline**, **Flame graph** and **Topology** show different views of the same events.
+3. Open **CQL** and run `FIRST CHANGE "gateway/discount_cents"`. Event 5 recorded zero. Return to **Timeline**, select event 5 and press the left arrow to see the state before that assignment.
+4. Choose **Fork** at checkpoint 4. Set **Discount (cents)** to the JSON number `500`. Give the branch a name and run it. **Compare** should show the order changing from failed to complete and the charge changing from 5,000 to 4,500 cents.
+5. Inspect the minimum edit set and follow its model path. Select the branch and use **Storage → Verify replay**. Chronos checks the stored history and regenerates the branch from its parent. The original payment stays recorded.
+
+Try a second experiment on the corrected branch. Set the deadline to 15 virtual milliseconds, then fork that result with payment first. Only one of the two ten-millisecond tasks fits. Both deadlines fail, but one schedule leaves a reservation and the other leaves a charge. The [demonstration guide](docs/DEMO.md) includes the walkthrough, script and failure matrix.
+
+![Chronos Studio showing service lanes, event ledger and causal evidence](docs/images/studio-timeline.png)
+
+## What replay means
+
+| Operation | What Chronos guarantees | Boundary |
+| --- | --- | --- |
+| Recorded-state reconstruction | Restore a checkpoint, apply tagged deltas and reduce later effects to a cursor. | Only explicitly captured state is visible. |
+| Deterministic effect replay | The same validated ordered events and reducer yield the same key map. | Ordering concurrent events for display does not establish causation. |
+| Counterfactual simulation | A versioned, deterministic Rust checkout model recomputes the suffix with virtual time, typed decisions and an unchanged control. | A matching final map cannot establish that every real intermediate step or future execution will match. |
+
+Chronos does not rewind machine instructions, process memory, a network peer or a database. Replaying an observation never repeats the original HTTP request, SQL transaction or file operation. The experiment code has no arbitrary command, SQL or plugin interface. It accepts a closed set of model inputs and persists only to the local Chronos log.
+
+The demo supports normal checkout, latency, outage, dropped messages, database failure, a lost update, inconsistent completion, duplicate charges, an incorrect total, a delayed message and job rollback. Forking is narrower. It accepts compatible sealed **normal**, **wrong_total**, **duplicate** and **job_failure** histories plus their descendants at checkpoints **0** and **4**.
+
+To try a separate application, follow the [standard-library Python example](docs/LAB.md#integrate-an-authorized-recorder). It records a successful stock reservation followed by an exception and queries both with CQL.
+
+## How the pieces fit
 
 ```mermaid
 flowchart LR
-  Client --> Gateway
-  Gateway --> Inventory
-  Gateway --> Payment
-  Gateway & Inventory & Payment -->|HTTP event protocol + trace context| Engine
-  Engine -->|append only| SQLite
-  Engine -->|WebSocket| Dashboard
-  SQLite --> Replay
-  Replay --> Dashboard
+    S[Studio] -->|Record| G[Gateway]
+    G --> I[Inventory + SQLite]
+    G --> P[Payment]
+    P --> Q[Bounded queue]
+    Q --> W[Worker + ledger]
+    G & I & P & W -->|Instrumented events| E[Rust engine]
+    E --> L[(SQLite WAL log)]
+    L --> R[Temporal index + snapshots]
+    R --> C[CQL and evidence]
+    R --> M[Checkout control + intervention]
+    M -->|Atomic branch| L
+    E -->|WebSocket| S
+    C --> S
 ```
 
-Each request actor maintains a Lamport clock and vector clock. A send increments both and passes them in request context; a receive merges the incoming clocks and increments its own. Events have explicit parent IDs, so a topological sort gives causal replay order. Concurrent events are ordered by `(Lamport, service, event ID)` for a stable *presentation and reducer order*, not as a claim that one happened before the other. The engine stores trace and span IDs from OpenTelemetry context. Only recorded state-transition effects are replayed; external HTTP, wall-clock, and database side effects are **not** re-executed. A replay is deterministic for the recorded log and reducer version, while a new live run may differ.
-
-SQLite WAL provides persistent, indexed event storage on one engine node. Full checkpoints every 16 ordered events and incremental state deltas every 4 events bound replay work. The log remains the source of truth. A run is sealed before checkpoint generation to avoid building snapshots on an incomplete causal graph. The engine flags missing parents and cycles rather than silently guessing a history.
-
-## Milestones and measurable acceptance criteria
-
-| Milestone | Acceptance criterion |
+| Read next | What it covers |
 | --- | --- |
-| 1. Causal core | Clock merge and happens-before tests; stable topological order; missing-parent/cycle rejection |
-| 2. Durable replay | SQLite persists across restart; state at every cursor equals full reduction; checkpoint and delta restoration match |
-| 3. Distributed demo | Gateway, inventory, payment run concurrently; real HTTP calls and database writes emit linked events; faults are configurable per run |
-| 4. Analysis | Controlled timeout, outage, drop, database fault and concurrent-write cases produce evidence-linked findings |
-| 5. Console | Live WebSocket stream; selectable runs, cursor, graph, topology, event and state inspectors; normal/fault comparison |
-| 6. Delivery | Unit and integration tests pass; Docker Compose starts four services plus UI; benchmark command reports measured throughput, replay latency, storage and peak RSS |
+| [Audit and roadmap](docs/ROADMAP.md) | Original bottlenecks, research references and acceptance gates |
+| [Architecture and decision records](docs/ARCHITECTURE.md) | Logical clocks, DAGs, event sourcing, ownership, fault tolerance and trade-offs |
+| [Lab and CQL reference](docs/LAB.md) | Capture contract, grammar, API examples, evidence and experiment semantics |
+| [Studio guide](docs/STUDIO.md) | Playback, keyboard navigation, paging, graph windows and browser tests |
+| [Independent debugging](docs/DEBUGGING.md) | Component-level tests, SQL checks and diagnosis |
+| [Benchmark report](docs/BENCHMARK-LAB.md) | Measured recording, restoration, lookup, storage, memory and browser costs |
 
-Verification on 11 December 2026: **8 Rust tests passed**, **7/7 local and 7/7 Compose scenarios passed**, the React production build completed, strict Clippy and formatting checks passed, and all five Compose containers started. The Compose suite also verified run persistence after an engine restart; the console reconnected to the WebSocket. The [benchmark report](docs/BENCHMARK.md) records release-build measurements and their limits.
+The compact API reads sealed histories in pages. Studio requests 96 events at a time. A live history still needs a full causal sort and its cursor positions can move. CQL and comparisons require sealed recordings. The HTTP analysis endpoint is limited to 4,096 events and a slice can reach only through cursor 4,096. Root-cause paths are evidence within that history. Missing instrumentation, concurrent writers and unobserved inputs can change the explanation.
 
-## Quick start
+In a [10-million-event counter run](docs/BENCHMARK-LAB.md#ten-million-events-after-interruption), the compact engine restored sampled cursors in **1.512 ms median** and **4.107 ms p95** after sealing. Building the index took 105.0 seconds. The counter has one state key. The benchmark resumed after an interruption and reports recording throughput only for the resumed segment.
 
-Prerequisites: Rust stable, Node.js 20+, Docker Compose for the container demo.
+## Verify the checkout
 
-```bash
-cargo test
-cd web && npm ci && npm run build && cd ..
-docker compose up --build
+Use current stable Rust with a C compiler and OpenSSL development libraries on Linux, Python 3, Node 24 and Chrome or Chromium. Set `CHROME_BIN` for a nonstandard browser path. The first group uses disposable databases and local processes.
+
+```sh
+cargo fmt --all -- --check
+cargo clippy --all-targets --locked -- -D warnings
+cargo test --all-targets --locked
+python3 tests/e2e.py
+python3 tests/capture_e2e.py
+python3 tests/lab_e2e.py
+npm --prefix web ci
+npm --prefix web test
+npm --prefix web run build
+cargo run --release --locked --bin chronos-bench -- 10000
 ```
 
-Open `http://localhost:5173`. Choose **Normal** or a fault scenario and click **Record →**. The API listens at `http://localhost:8080`.
+The second group targets **your running local Compose project**. It creates synthetic recordings and restarts that project's engine to test persistence.
 
-The scenario selector supports `normal`, `latency`, `outage`, `drop`, `database`, `race`, and `inconsistent`. Every click creates a separate durable run. The engine's JSON endpoints are also usable without the UI:
-
-```bash
-curl -X POST http://localhost:8081/demo/run -H 'Content-Type: application/json' -d '{"scenario":"race"}'
-curl http://localhost:8080/api/runs
-curl http://localhost:8080/api/runs/<run-id>/events
-curl 'http://localhost:8080/api/runs/<run-id>/state?cursor=5'
-curl http://localhost:8080/api/runs/<run-id>/findings
+```sh
+export CHRONOS_URL="http://127.0.0.1:${CHRONOS_ENGINE_PORT:-8080}"
+export CHRONOS_GATEWAY_URL="http://127.0.0.1:${CHRONOS_GATEWAY_PORT:-8081}"
+export STUDIO_URL="http://127.0.0.1:${CHRONOS_WEB_PORT:-5173}"
+python3 tests/compose_e2e.py
+npm --prefix web run smoke
+npm --prefix web run bench
 ```
 
-`POST /api/runs` creates a run, `POST /api/events` appends an instrumented event, and `POST /api/runs/{id}/seal` validates the DAG and creates snapshots. `/api/ws` broadcasts new events and a resync signal when a client falls behind. The dashboard uses these APIs; it does not calculate replay state in the browser.
+## Data and operational limits
 
-For local development, run `cargo run --bin chronos-engine`, `cargo run --bin chronos-service -- gateway` (and `inventory`, `payment`) with environment variables in `compose.yaml`; then `cd web && npm run dev`.
+Capture is opt-in through application calls. Use synthetic or explicitly approved data only. The engine binds to loopback by default and checks service names and identifiers. It masks selected sensitive fields before writing or broadcasting events. Arbitrary free text, IDs, source snippets and labels can still contain private information. Keep them clean at the recorder. The storage layer is unencrypted, local and single-writer. It has no tenant isolation or authentication. Protect volume access and keep the raw ingest API private.
 
-Run the local end-to-end suite with `python3 tests/e2e.py`. Run release benchmarks with `cargo build --release --bin chronos-bench && target/release/chronos-bench 10000`.
-With Compose running, `python3 tests/compose_e2e.py` checks all scenarios and persistence across an engine restart.
-
-## Capabilities and limits
-
-- Real event capture, causal clocks, trace context, SQLite persistence, WebSocket streaming, state reconstruction, and controlled failure analysis are implemented.
-- Checkpoints are made after a run is sealed. Live runs can be inspected by full replay, but their cursor order can change when delayed causal ancestors arrive.
-- Replay reproduces **recorded state effects**, not arbitrary process instructions, network packets, SQL queries, threads, or external dependencies. This is event-sourced debugging rather than process-level deterministic execution.
-- The demo fault injector is scoped to local demo services. Analysis is heuristic and reports evidence; it does not prove a unique root cause.
-- The engine uses one SQLite writer. It is intended for local debugging and moderate workloads, not a highly available production recorder.
-- The demo service writes and recorder delivery are not atomic. The recorder retries transient delivery failures using stable event IDs, but an unrecoverable recorder outage can leave a service-side change without a Chronos event. Production instrumentation would need a transactional outbox.
-- The local API has no authentication and permits cross-origin requests. Bind or isolate the Compose network before using it outside a trusted development machine.
-
-See [architecture](docs/ARCHITECTURE.md), [debugging guide](docs/DEBUGGING.md), [benchmark report](docs/BENCHMARK.md), [deployment guide](docs/DEPLOYMENT.md), and [demo script](docs/DEMO.md).
-
-## Repository map
-
-| Path | Responsibility |
-| --- | --- |
-| `src/clock.rs`, `src/model.rs` | Logical clocks and immutable event schema |
-| `src/replay.rs`, `src/store.rs` | Causal sorting, reducer, SQLite log and snapshots |
-| `src/analysis.rs` | Evidence-linked failure heuristics |
-| `src/bin/engine.rs` | REST and WebSocket server |
-| `src/bin/service.rs` | Three distributed demo service roles and fault injection |
-| `src/bin/bench.rs` | Repeatable throughput, replay, storage and resource measurements |
-| `web/src/` | React console and visual projections |
-| `tests/e2e.py`, `tests/compose_e2e.py` | Seven local and seven Compose HTTP/SQLite scenarios, plus restart persistence |
-| `Dockerfile.demo`, `scripts/chronos-demo` | One-container deployment with concurrent processes and persistent SQLite data |
-
-## Computer science model
-
-Lamport clocks preserve the direction of known dependencies. Vector clocks distinguish before/after from concurrency. Explicit parent IDs define the causal DAG. The topological order is stable but does not claim a unique real-time order for concurrent events. The log is append-only and the state machine is a pure reducer over recorded effects. Full and incremental snapshots speed reconstruction without replacing the log. Async service calls and a deliberate lost-update race demonstrate distributed concurrency. Rust ownership, `Arc`, a mutex-protected SQLite handle, and short-lived service connections define the memory and concurrency model. WAL persistence and retryable idempotent ingestion provide limited fault tolerance. See the [architecture decision record](docs/ARCHITECTURE.md) and [subsystem debugging guide](docs/DEBUGGING.md) for algorithms, trade-offs and independent troubleshooting steps.
+The worker queue is in memory. The engine log and service transactions are separate commits. A crash between them can leave missing observations. Verification detects storage inconsistencies in captured data, with no guarantee that the application emitted every fact. The [Apache 2.0 license](LICENSE) applies.

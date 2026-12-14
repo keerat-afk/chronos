@@ -1,4 +1,6 @@
-# Benchmark report
+# Historical benchmark report
+
+This report describes the original format before storage version 2. See the [laboratory measurements](BENCHMARK-LAB.md) for the current workload and results.
 
 Measured on 11 December 2026 (Asia/Kolkata). Host: Apple Silicon arm64, `Mac14,7`, 8 GiB RAM, macOS 14.8.4. Rust release build (`cargo build --release --bin chronos-bench`). Docker was idle during the measurements.
 

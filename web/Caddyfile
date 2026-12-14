@@ -1,4 +1,13 @@
 :{$PORT:5173} {
+	@lab {
+		method POST
+		path /api/runs/*/query /api/runs/*/fork /api/runs/*/sweep
+		expression `"{$CHRONOS_LAB:0}" == "1"`
+	}
+	handle @lab {
+		reverse_proxy {$CHRONOS_ENGINE:http://localhost:8080}
+	}
+
 	handle /api/* {
 		@write method POST PUT PATCH DELETE
 		respond @write "The public API is read-only" 405
