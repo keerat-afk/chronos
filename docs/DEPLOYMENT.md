@@ -1,6 +1,8 @@
 # Live demo deployment
 
-The verified public deployment is [chronos-demo-production.up.railway.app](https://chronos-demo-production.up.railway.app). On 11 December 2026, the dashboard, normal and latency runs, causal findings, replay state, WebSocket handshake, and run persistence after a service restart were checked through this URL.
+The earlier release was deployed at [chronos-demo-production.up.railway.app](https://chronos-demo-production.up.railway.app). On 11 December 2026, the dashboard, normal and latency runs, causal findings, replay state, WebSocket handshake, and run persistence after a service restart were checked through this URL.
+
+The laboratory changes in this checkout are local. Neither cloud packaging option enables experiments by default. Use the local Compose stack for branch creation and CQL through Studio.
 
 The production demo uses `Dockerfile.demo`. It runs the engine, gateway, inventory, payment, and Caddy as five concurrent processes in one container. Caddy serves the built React dashboard and proxies `/api` and `/demo` to the local Rust processes. The three SQLite files live in `/data`, which must be backed by a persistent volume. If any process exits, the launcher stops the others so the platform can restart the entire container.
 

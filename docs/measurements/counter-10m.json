@@ -1,0 +1,32 @@
+{
+  "added_us_per_event": 224.1303280699904,
+  "batch_size": 4096,
+  "bytes_per_event": 669.9627208,
+  "cpu_system_seconds": 185.347562,
+  "cpu_user_seconds": 229.945454,
+  "events": 10000000,
+  "events_per_second": 4440.131781983097,
+  "generation_seconds": 4.787299375,
+  "ingest_seconds": 990.788610791,
+  "new_events": 4399232,
+  "page32_median_ms": 0.223417,
+  "page32_p95_ms": 0.926083,
+  "payload": {
+    "checkpoints": 156250,
+    "compressed_bytes": 1910443886,
+    "events": 10000000,
+    "raw_bytes": 3095555563,
+    "sealed": true
+  },
+  "peak_rss_bytes": 39305216,
+  "platform": "macos",
+  "query_median_ms": 0.0043749999999999995,
+  "query_p95_ms": 0.010292,
+  "raw_over_compressed": 1.6203331517270223,
+  "replay_median_ms": 1.512375,
+  "replay_p95_ms": 4.106791,
+  "resumed_from": 5600768,
+  "seal_seconds": 105.023392125,
+  "storage_bytes": 6699627208,
+  "verification_seconds": 88.99651875
+}

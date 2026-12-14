@@ -5,6 +5,7 @@ from pathlib import Path
 import subprocess
 import time
 from urllib.request import Request, urlopen
+from e2e import SCENARIOS, check_trace, check_checkout
 
 ROOT = Path(__file__).resolve().parents[1]
 ENGINE = os.environ.get("CHRONOS_URL", "http://localhost:8080")
@@ -29,17 +30,8 @@ def ready(url):
 def main():
     ready(f"{ENGINE}/api/health")
     ready(f"{GATEWAY}/health")
-    expected = {
-        "normal": (True, set()),
-        "latency": (False, {"timeout_cascade", "orphaned_reservation"}),
-        "outage": (False, {"service_failure"}),
-        "drop": (False, {"message_dropped"}),
-        "database": (False, {"database_failure"}),
-        "race": (True, {"concurrent_write"}),
-        "inconsistent": (False, {"inconsistent_state"}),
-    }
     created = []
-    for scenario, (success, required) in expected.items():
+    for scenario, (success, required) in SCENARIOS.items():
         result = request(f"{GATEWAY}/demo/run", {"scenario": scenario})
         run_id = result["run_id"]
         created.append(run_id)
@@ -47,6 +39,8 @@ def main():
         findings = request(f"{ENGINE}/api/runs/{run_id}/findings")
         state = request(f"{ENGINE}/api/runs/{run_id}/state?cursor={len(events)}")
         assert result["success"] == success, (scenario, result)
+        check_trace(events)
+        check_checkout(scenario, state["state"], events)
         assert required <= {finding["kind"] for finding in findings}, (scenario, findings)
         assert state["total"] == len(events)
         assert all(event["run_id"] == run_id for event in events)
@@ -57,7 +51,7 @@ def main():
     assert set(created) <= persisted, "recorded runs did not survive engine restart"
     for run_id in created:
         assert request(f"{ENGINE}/api/runs/{run_id}/state")["total"] > 0
-    print("COMPOSE E2E PASS: 7 scenarios, reconstruction and restart persistence")
+    print(f"COMPOSE E2E PASS: {len(SCENARIOS)} scenarios, reconstruction and restart persistence")
 
 
 if __name__ == "__main__":

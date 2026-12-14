@@ -1,16 +1,17 @@
 services:
   engine:
     build: .
-    image: chronos:local
+    image: ${CHRONOS_IMAGE:-chronos:local}
     pull_policy: build
     command: ["chronos-engine"]
     environment:
       PORT: "8080"
       CHRONOS_DB: /data/chronos.db
+      CHRONOS_LAB: "1"
     volumes: ["engine_data:/data"]
-    ports: ["8080:8080"]
+    ports: ["127.0.0.1:${CHRONOS_ENGINE_PORT:-8080}:8080"]
   gateway:
-    image: chronos:local
+    image: ${CHRONOS_IMAGE:-chronos:local}
     pull_policy: never
     command: ["chronos-service", "gateway"]
     depends_on: [engine]
@@ -19,9 +20,9 @@ services:
       CHRONOS_ENGINE: http://engine:8080
       INVENTORY_URL: http://inventory:8082
       PAYMENT_URL: http://payment:8083
-    ports: ["8081:8081"]
+    ports: ["127.0.0.1:${CHRONOS_GATEWAY_PORT:-8081}:8081"]
   inventory:
-    image: chronos:local
+    image: ${CHRONOS_IMAGE:-chronos:local}
     pull_policy: never
     command: ["chronos-service", "inventory"]
     depends_on: [engine]
@@ -31,7 +32,7 @@ services:
       CHRONOS_SERVICE_DB: /data/inventory.db
     volumes: ["inventory_data:/data"]
   payment:
-    image: chronos:local
+    image: ${CHRONOS_IMAGE:-chronos:local}
     pull_policy: never
     command: ["chronos-service", "payment"]
     depends_on: [engine]
@@ -45,8 +46,9 @@ services:
     environment:
       CHRONOS_ENGINE: http://engine:8080
       CHRONOS_GATEWAY: http://gateway:8081
+      CHRONOS_LAB: "1"
     depends_on: [engine,gateway,inventory,payment]
-    ports: ["5173:5173"]
+    ports: ["127.0.0.1:${CHRONOS_WEB_PORT:-5173}:5173"]
 volumes:
   engine_data:
   inventory_data:

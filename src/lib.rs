@@ -1,5 +1,9 @@
 pub mod analysis;
+pub mod capture;
 pub mod clock;
+pub mod cql;
+pub mod evidence;
+pub mod lab;
 pub mod model;
 pub mod replay;
 pub mod store;

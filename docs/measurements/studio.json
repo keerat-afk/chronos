@@ -1,0 +1,41 @@
+[
+  {
+    "workload": "wrong_total · alternating Home and End",
+    "event_pages": 0,
+    "events": 31,
+    "samples": 20,
+    "metric": "chronos.seek",
+    "browser": "159.0.8154.59",
+    "platform": "darwin",
+    "arch": "arm64",
+    "p50_ms": 33.2,
+    "p95_ms": 33.8,
+    "max_ms": 34
+  },
+  {
+    "workload": "synthetic counter · alternating Home and End",
+    "event_pages": 22,
+    "events": 10000,
+    "samples": 20,
+    "metric": "chronos.seek",
+    "browser": "159.0.8154.59",
+    "platform": "darwin",
+    "arch": "arm64",
+    "p50_ms": 33.1,
+    "p95_ms": 34.1,
+    "max_ms": 49
+  },
+  {
+    "workload": "synthetic counter · alternating Home and End",
+    "event_pages": 22,
+    "events": 10000000,
+    "samples": 20,
+    "metric": "chronos.seek",
+    "browser": "159.0.8154.59",
+    "platform": "darwin",
+    "arch": "arm64",
+    "p50_ms": 33.2,
+    "p95_ms": 33.4,
+    "max_ms": 33.5
+  }
+]
