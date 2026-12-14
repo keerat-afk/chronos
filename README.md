@@ -4,6 +4,8 @@ An order failed, the payment ledger shows a $50 charge and the inventory service
 
 Chronos records a distributed checkout, reconstructs state at each event and lets you test a proposed fix on a separate timeline. In the pricing example, the gateway recorded a zero discount where the promotion called for $5. A local checkout model first has to reproduce the original final state. Change the discount to 500 cents and compare the resulting order and ledger against the original.
 
+[Open the live demo](https://chronos-demo-production.up.railway.app/) and choose **Wrong Total → Record**. Open **Evidence** to trace the failed checkout to the missing discount. The public demo supports recording, replay and comparison. Use the local setup below to query a run or fork it and test a fix.
+
 [![Chronos Studio comparing a failed $50 checkout with a completed $45 branch](docs/images/studio-compare.png)](docs/DEMO.md)
 
 ## Run it locally
@@ -23,7 +25,7 @@ export COMPOSE_PROJECT_NAME=chronos-lab-verify CHRONOS_IMAGE=chronos:lab-verify
 export CHRONOS_WEB_PORT=15174 CHRONOS_ENGINE_PORT=18080 CHRONOS_GATEWAY_PORT=18081
 ```
 
-That configuration serves [Studio on port 15174](http://127.0.0.1:15174). `docker compose down` stops the current project and keeps its named volumes. Back up databases before upgrading. The v2 engine migrates legacy logs on open. Use this checkout to try the lab. The [earlier public demo](docs/DEPLOYMENT.md) runs a different build.
+That configuration serves [Studio on port 15174](http://127.0.0.1:15174). `docker compose down` stops the current project and keeps its named volumes. Back up databases before upgrading. The v2 engine migrates legacy logs on open. See the [deployment guide](docs/DEPLOYMENT.md) for public hosting.
 
 ## Follow one failure
 

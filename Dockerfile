@@ -2,9 +2,8 @@ FROM rust:1.100-bookworm AS builder
 WORKDIR /app
 COPY Cargo.toml Cargo.lock ./
 COPY src ./src
-RUN --mount=type=cache,id=chronos-cargo-registry,target=/usr/local/cargo/registry \
-    --mount=type=cache,id=chronos-cargo-target,target=/app/target \
-    cargo build --locked --release --bins --jobs 2 && \
+# The same image builds on local Docker and multiple Railway services.
+RUN cargo build --locked --release --bins --jobs 2 && \
     mkdir /out && cp target/release/chronos-engine target/release/chronos-service target/release/chronos-bench /out/
 
 FROM debian:bookworm-slim
